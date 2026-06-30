@@ -72,6 +72,8 @@ My goal with this documentation is to make it easier for myself to remember how 
   - [Wallos](#wallos)
     - [Adding Wallos to Homepage](#adding-wallos-to-homepage)
     - [AI-powered financial optimization](#ai-powered-financial-optimization)
+  - [Gotify](#gotify)
+    - [Adding Gotify to Homepage](#adding-gotify-to-homepage)
 - [Native services and automation](#native-services-and-automation)
   - [Music backup](#music-backup)
   - [Planka backup](#planka-backup)
@@ -2113,6 +2115,77 @@ With the network path clear, navigate to the AI Recommendations section in the W
 > Change the Base URL and AI Model name to match your actual llama-swap configuration if they are different.
 
 Save the settings and click on the new "Generate Recommendations" button to see AI-powered financial optimization suggestions based on your current subscriptions.
+
+### Gotify
+
+I use [Gotify](https://github.com/gotify/server) as my private, self-hosted notification server. It allows me to send push notifications to my phone or web browser via a simple HTTP POST request.
+
+First, create the project directory and the data folder:
+
+```bash
+mkdir -p ~/docker-projects/gotify/data
+cd ~/docker-projects/gotify
+```
+
+To run Gotify as a non-root user, set the ownership of the data directory to your user (`1000`) and the docker group (`988`):
+
+```bash
+sudo chown -R 1000:988 ~/docker-projects/gotify/data
+```
+
+Create the `docker-compose.yml` file:
+
+```bash
+nano docker-compose.yml
+```
+
+Paste the following Docker Compose configuration. I use port `8383` to avoid conflicts with other services, and specify the non-root user (`1000:988`):
+
+```yaml
+services:
+  gotify:
+    image: gotify/server:latest
+    container_name: gotify
+    user: "1000:988"
+    ports:
+      - "8383:80"
+    environment:
+      - TZ=Africa/Casablanca
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+```
+
+To create and start the container, run:
+
+```bash
+docker compose up -d
+```
+
+You can now access the Gotify dashboard here: [http://192.168.1.14:8383](http://192.168.1.14:8383). On your first visit, log in using the default credentials (`admin` / `admin`) and immediately change the admin password in the users settings.
+
+To send notifications from a script:
+
+- Go to the **Apps** tab.
+- Click **Create application**, give it a name (e.g. `SetupRkhis telemetry`), and click Create.
+- Copy the generated App Token (e.g. `AnT_1234567`).
+
+#### Adding Gotify to Homepage
+
+Let's add Gotify to the Homepage dashboard. Open `services.yaml`:
+
+```bash
+nano ~/docker-projects/homepage/config/services.yaml
+```
+
+Add the following under your your `Self-hosted services` category:
+
+```yaml
+    - Gotify:
+        href: http://192.168.1.14:8383
+        description: Push notification service
+        icon: gotify.png
+```
 
 ## Native services and automation
 
