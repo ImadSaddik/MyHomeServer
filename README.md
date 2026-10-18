@@ -2530,6 +2530,44 @@ Here are some core server mods I installed:
 - [True Ending](https://www.curseforge.com/minecraft/mc-mods/true-ending): Overhauls the Ender Dragon fight.
 - [Just Enough Items (JEI)](https://www.curseforge.com/minecraft/mc-mods/jei): Required on the server for Minecraft 1.21.2 and newer to sync crafting recipes to the players.
 
+#### Player whitelisting
+
+When running a Minecraft server, especially one reachable beyond your local network, enabling a player whitelist is essential. Without a whitelist, any automated scanner or internet bot that discovers the address can join the game and grief your builds.
+
+Because this server runs in offline mode (`online-mode=false` in `server.properties`) to allow players without an official Microsoft account to join, player UUIDs are calculated locally using Version 3 UUIDs instead of being verified by Mojang. 
+
+If you use the in-game command `whitelist add <player>`, Minecraft might query Mojang's online database, which can assign an online UUID or force the username to lowercase, causing connection rejections for offline clients.
+
+To prevent this, find the exact offline UUIDs of players who have previously connected by checking the user cache:
+
+```bash
+cat /opt/minecraft/server/usercache.json
+```
+
+Then, manually configure `/opt/minecraft/server/whitelist.json` with the exact offline UUIDs and username capitalization:
+
+```json
+[
+  {
+    "uuid": "a1d01527-4ad8-33f8-a6a3-3d42faf73a26",
+    "name": "xxx"
+  },
+  {
+    "uuid": "688ccb37-cc3c-3aaf-b62a-639da407040c",
+    "name": "xxx"
+  }
+]
+```
+
+Finally, attach to the running `screen` console (or send the commands directly from your terminal) to enable and reload the whitelist:
+
+```bash
+screen -S mc-server -X stuff "whitelist on$(printf \\r)"
+screen -S mc-server -X stuff "whitelist reload$(printf \\r)"
+```
+
+With the whitelist enabled, anyone not on this list will be rejected immediately before world data is ever sent to their client.
+
 #### Automated backups
 
 To prevent data loss, we will schedule a script to back up the world files every night. 
