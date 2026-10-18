@@ -2568,6 +2568,84 @@ screen -S mc-server -X stuff "whitelist reload$(printf \\r)"
 
 With the whitelist enabled, anyone not on this list will be rejected immediately before world data is ever sent to their client.
 
+#### Remote access with playit.gg
+
+Playing on LAN works well when all players are on the same local network. However, when playing with friends or family located in different cities, you need a way to route remote connections to the mini PC.
+
+Standard solutions have notable drawbacks:
+
+- **Direct port forwarding**: Requires opening port `25565` on your router, exposes your home public IP address, and often fails due to [ISP Carrier-Grade NAT](https://en.wikipedia.org/wiki/Carrier-grade_NAT) (CGNAT) or dynamic IP changes.
+- **Mesh VPNs (like Tailscale)**: Require every player to install and configure client software on their machines.
+
+To keep the setup completely frictionless for remote players, we use [playit.gg](https://playit.gg/). It establishes an outbound, encrypted tunnel to an anycast routing network. Remote players simply connect using a public gaming domain (such as `something.tun.ply.gg`) directly in the Minecraft multiplayer menu without installing any extra software.
+
+##### Security model and network isolation
+
+`playit.gg` operates as an **application-layer TCP proxy**, not a VPN. Here is why this setup is secure:
+
+- **Strict port isolation**: The tunnel maps exclusively to `127.0.0.1:25565`. Remote traffic cannot reach SSH (port 22), the Docker dashboard, local files, or any other device on the home network.
+- **Scanner blocking**: The tunnel is configured with "Block numerical IP and scanners", which drops automated internet-wide port scans before they reach the server.
+
+  ![playit tunnel configuration screenshot](images/playit_tunnel_config.png)
+
+- **Non-root execution**: The `playit` agent daemon runs as an unprivileged system user (`playit`), and Minecraft runs as user `imad`.
+
+##### Installing playit
+
+Install the official package repository and agent daemon using their automated install script:
+
+```bash
+curl -fsSL https://packages.playit.gg/install.sh | sudo bash
+```
+
+The script configures the GPG signing keys in `/usr/share/keyrings/playit.gpg`, adds the repository to `/etc/apt/sources.list.d/playit.list`, and installs the `playit` package via `apt`.
+
+##### Claiming the tunnel
+
+Run `playit` once in your terminal to generate a claim link:
+
+```bash
+playit
+```
+
+Copy the generated URL (e.g. `https://playit.gg/claim/xxxx-xxxx`) and open it in your web browser. Follow these steps:
+
+- Log in or create an account on playit.gg.
+- Assign an agent name matching your server.
+- In the next steps, select the following options:
+  - **Tunnel Type**: `Minecraft Java`
+  - **Local IP**: `127.0.0.1`
+  - **Local Port**: `25565`
+  - **Proxy Protocol**: `None`
+- Once created, note your assigned public address (e.g. `something.tun.ply.gg`).
+- In your server terminal, press `Ctrl + C` to stop the foreground process.
+
+##### On-demand tunnel lifecycle
+
+To maintain absolute peace of mind, the tunnel should not remain active when you are not playing. We want an **on-demand lifecycle**: when Minecraft starts, the tunnel opens; when Minecraft stops (or during the nightly sleep), the tunnel closes completely.
+
+First, prevent `playit` from launching automatically on server boot:
+
+```bash
+sudo systemctl disable playit
+```
+
+Because the Minecraft scripts and the FastAPI web dashboard run under your regular user, they need permission to start and stop the `playit` service without hanging on a sudo password prompt.
+
+Add a drop-in sudoers rule:
+
+```bash
+echo "imad ALL=(ALL) NOPASSWD: /usr/bin/systemctl start playit, /usr/bin/systemctl stop playit" | sudo tee /etc/sudoers.d/playit
+```
+
+Set the file permissions so the root owner and group can read it, and nobody can write to it:
+
+```bash
+sudo chmod 440 /etc/sudoers.d/playit
+```
+
+With these permissions in place, `start.sh` starts `playit` automatically, `stop.sh` terminates it, and the nightly shutdown script (`nightly_sleep.sh`) guarantees the tunnel is severed every night.
+
 #### Automated backups
 
 To prevent data loss, we will schedule a script to back up the world files every night. 
