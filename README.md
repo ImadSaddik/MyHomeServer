@@ -81,6 +81,8 @@ My goal with this documentation is to make it easier for myself to remember how 
     - [Accepting the EULA](#accepting-the-eula)
     - [Start and stop scripts](#start-and-stop-scripts)
     - [Server mods](#server-mods)
+    - [Player whitelisting](#player-whitelisting)
+    - [Remote access with playit.gg](#remote-access-with-playitgg)
     - [Automated backups](#automated-backups)
   - [Minecraft dashboard](#minecraft-dashboard)
     - [Systemd backend service](#systemd-backend-service)
