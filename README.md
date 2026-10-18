@@ -2465,7 +2465,7 @@ echo "eula=true" > eula.txt
 
 #### Start and stop scripts
 
-We need to create scripts to easily start and stop the server in the background using `screen`. 
+We need to create scripts to easily start and stop the server in the background using `screen`. These scripts also automatically start and stop the `playit` remote tunnel service so external access only runs while the server is active.
 
 Create the start script:
 
@@ -2473,10 +2473,11 @@ Create the start script:
 nano start.sh
 ```
 
-Paste the following code. This command creates a detached screen session named `mc-server` and allocates 4GB of RAM to the Java process:
+Paste the following code. This command launches the `playit` background tunnel, creates a detached screen session named `mc-server`, and allocates 4GB of RAM to the Java process:
 
 ```bash
 #!/bin/bash
+sudo systemctl start playit
 screen -dmS mc-server java -Xms4G -Xmx4G -jar fabric-server-launch.jar nogui
 ```
 
@@ -2486,11 +2487,18 @@ Create the stop script:
 nano stop.sh
 ```
 
-Paste the following code. Instead of killing the process abruptly, this script sends the graceful `stop` command directly into the running screen session:
+Paste the following code. It stops the remote tunnel first, checks if the screen session is active, and sends the graceful `stop` command directly into the running Minecraft session:
 
 ```bash
 #!/bin/bash
-screen -S mc-server -X stuff "stop$(printf \\r)"
+sudo systemctl stop playit
+
+if screen -list | grep -q "\.mc-server"; then
+    echo "Stopping Minecraft server..."
+    screen -S mc-server -X stuff "stop$(printf \\r)"
+else
+    echo "Minecraft server is already stopped."
+fi
 ```
 
 Make both scripts executable:
