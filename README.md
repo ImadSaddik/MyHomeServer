@@ -74,15 +74,16 @@ My goal with this documentation is to make it easier for myself to remember how 
     - [AI-powered financial optimization](#ai-powered-financial-optimization)
   - [Gotify](#gotify)
     - [Adding Gotify to Homepage](#adding-gotify-to-homepage)
-- [Native services and automation](#native-services-and-automation)
-  - [Music backup](#music-backup)
-  - [Planka backup](#planka-backup)
   - [Minecraft server](#minecraft-server)
-    - [Accepting the EULA](#accepting-the-eula)
+    - [Security hardening](#security-hardening)
     - [Start and stop scripts](#start-and-stop-scripts)
     - [Server mods](#server-mods)
     - [Player whitelisting](#player-whitelisting)
     - [Automated backups](#automated-backups)
+    - [Upgrading Minecraft versions](#upgrading-minecraft-versions)
+- [Native services and automation](#native-services-and-automation)
+  - [Music backup](#music-backup)
+  - [Planka backup](#planka-backup)
   - [Minecraft dashboard](#minecraft-dashboard)
     - [Systemd backend service](#systemd-backend-service)
     - [Building the Vue.js frontend](#building-the-vuejs-frontend)
@@ -2188,6 +2189,208 @@ Add the following under your your `Self-hosted services` category:
         icon: gotify.png
 ```
 
+### Minecraft server
+
+We run a modded [Fabric](https://fabricmc.net/) Minecraft server (Java Edition `26.3`, LAN-only) inside an isolated Docker container using the [itzg/minecraft-server](https://docker-minecraft-server.readthedocs.io/) `java25` image.
+
+Running Minecraft in Docker keeps Java 25 self-contained, makes version upgrades straightforward, and most importantly contains third-party mods inside a hardened sandbox so a compromised mod cannot touch SSH keys, other `~/docker-projects/` services, backups, or `/var/run/docker.sock`.
+
+Create the project directories and generate a random internal RCON password secret:
+
+```bash
+mkdir -p ~/docker-projects/minecraft/data ~/docker-projects/minecraft/backup
+openssl rand -hex 24 > ~/docker-projects/minecraft/rcon_password.secret
+chmod 600 ~/docker-projects/minecraft/rcon_password.secret
+```
+
+Create `~/docker-projects/minecraft/docker-compose.yml`:
+
+```yaml
+services:
+  minecraft:
+    image: itzg/minecraft-server:java25
+    container_name: minecraft
+    user: "1000:1000"
+    restart: "no"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    labels:
+      - "com.centurylinklabs.watchtower.enable=false"
+    ports:
+      - "25565:25565"
+    environment:
+      TZ: "Africa/Casablanca"
+      EULA: "TRUE"
+      TYPE: "FABRIC"
+      VERSION: "26.3"
+      MEMORY: "4G"
+      ONLINE_MODE: "FALSE"
+      ENABLE_WHITELIST: "TRUE"
+      ENFORCE_WHITELIST: "FALSE"
+      EXISTING_WHITELIST_FILE: "SKIP"
+      DIFFICULTY: "easy"
+      MODE: "survival"
+      MAX_PLAYERS: "20"
+      MOTD: "A Minecraft Server"
+      VIEW_DISTANCE: "10"
+      SIMULATION_DISTANCE: "10"
+      SPAWN_PROTECTION: "16"
+      ENABLE_RCON: "TRUE"
+      RCON_PASSWORD_FILE: "/run/secrets/rcon_password"
+      STOP_DURATION: "60"
+    volumes:
+      - ./data:/data
+    secrets:
+      - rcon_password
+    stdin_open: true
+    tty: true
+
+secrets:
+  rcon_password:
+    file: ./rcon_password.secret
+```
+
+#### Security hardening
+
+Because this server runs community mods, the compose file restricts the container to the minimum access Minecraft needs. Each hardening choice addresses a specific risk:
+
+- **Strict volume boundary**: Mount only `./data` at `/data` so that the container cannot access `/home/imad`, `/var/run/docker.sock`, or `./backup`.
+- **Unprivileged execution**: Run as `user: "1000:1000"` without the host `docker` group, drop all default Linux kernel capabilities with `cap_drop: [ALL]`, and block privilege escalation with `no-new-privileges:true`.
+- **Internal-only RCON**: Enable RCON (Minecraft's Remote Console protocol) for clean shutdowns and live backups, and leave port `25575` unpublished so that nothing outside the container can reach it.
+- **On-demand lifecycle**: Set `restart: "no"` so that the server stays off until you start it from the dashboard, and set `com.centurylinklabs.watchtower.enable=false` so that Watchtower's 21:00 run never restarts an active game session.
+
+#### Start and stop scripts
+
+The dashboard and the nightly sleep script control the container through two wrapper scripts in `~/docker-projects/minecraft/`.
+
+Create `~/docker-projects/minecraft/start.sh`:
+
+```bash
+#!/bin/bash
+set -euo pipefail
+docker compose -f /home/imad/docker-projects/minecraft/docker-compose.yml up -d
+```
+
+Create `~/docker-projects/minecraft/stop.sh`:
+
+```bash
+#!/bin/bash
+set -euo pipefail
+
+if docker ps -q -f name='^/minecraft$' | grep -q .; then
+    echo "Stopping Minecraft server gracefully..."
+    docker stop -t 60 minecraft
+else
+    echo "Minecraft server is already stopped."
+fi
+```
+
+Make both scripts executable:
+
+```bash
+chmod +x ~/docker-projects/minecraft/start.sh ~/docker-projects/minecraft/stop.sh
+```
+
+> [!TIP]
+> `docker stop -t 60 minecraft` runs `rcon-cli stop` inside the container and waits until Minecraft finishes saving all dimensions before exiting. That ensures that `nightly_sleep.sh` never powers off the server mid-save.
+
+#### Server mods
+
+Place Fabric server mods in `~/docker-projects/minecraft/data/mods/` and Vanilla Tweaks datapacks in `~/docker-projects/minecraft/data/world/datapacks/`. Almost every Fabric mod depends on [Fabric API](https://modrinth.com/mod/fabric-api), so keep its version matched to your Minecraft version.
+
+> [!WARNING]
+> Do not place client-only mods like `JourneyMap` in the server `mods` folder, or the headless server will crash on startup.
+
+Rather than keeping a static mod list here that goes out of date, you can view the live list of installed mods at any time in the Minecraft dashboard (`http://192.168.1.14:8080/`).
+
+#### Player whitelisting
+
+Because this LAN server runs in offline mode (`ONLINE_MODE: "FALSE"`), Minecraft generates player UUIDs locally as Version 3 UUIDs. To prevent Mojang lookup mismatches, add each player's exact offline UUID from `usercache.json` to `~/docker-projects/minecraft/data/whitelist.json`. Setting `EXISTING_WHITELIST_FILE: "SKIP"` ensures that the container never overwrites `whitelist.json` when it boots.
+
+When the server is running, you can inspect or reload the whitelist through internal RCON:
+
+```bash
+docker exec minecraft rcon-cli whitelist list
+docker exec minecraft rcon-cli whitelist reload
+```
+
+#### Automated backups
+
+World backups live outside the container mount at `~/docker-projects/minecraft/backup/` so that a compromised mod cannot delete or alter saved snapshots.
+
+Create `~/docker-projects/minecraft/backup/backup.sh` and replace `your-uuid-here` with your Healthchecks UUID:
+
+```bash
+#!/bin/bash
+set -euo pipefail
+
+BACKUP_DIR="/home/imad/docker-projects/minecraft/backup"
+DATA_DIR="/home/imad/docker-projects/minecraft/data"
+TIMESTAMP=$(date +"%Y-%m-%d_%H-%M-%S")
+BACKUP_FILE="$BACKUP_DIR/world_backup_$TIMESTAMP.tar.gz"
+HEALTHCHECK_URL="http://192.168.1.14:6969/ping/your-uuid-here"
+SAVING_PAUSED=false
+
+resume_saving() {
+    if [ "$SAVING_PAUSED" = true ]; then
+        docker exec minecraft rcon-cli save-on > /dev/null 2>&1 || true
+        SAVING_PAUSED=false
+    fi
+}
+
+trap resume_saving EXIT
+
+is_container_running() {
+    docker ps -q -f name='^/minecraft$' | grep -q .
+}
+
+main() {
+    mkdir -p "$BACKUP_DIR"
+    curl -fsS --retry 3 "$HEALTHCHECK_URL/start" > /dev/null
+
+    if is_container_running; then
+        docker exec minecraft rcon-cli save-off > /dev/null
+        SAVING_PAUSED=true
+        docker exec minecraft rcon-cli save-all flush > /dev/null
+        sleep 2
+    fi
+
+    tar -czf "$BACKUP_FILE" -C "$DATA_DIR" world
+
+    resume_saving
+
+    # Delete automated world backups older than 7 days to save SSD space
+    find "$BACKUP_DIR" -type f -name "world_backup_*.tar.gz" -mtime +7 -delete || true
+
+    curl -fsS --retry 3 "$HEALTHCHECK_URL" > /dev/null
+}
+
+main
+```
+
+If the container is running at backup time, the script temporarily disables autosaving and flushes pending chunks to disk via RCON before archiving `world/`. The `EXIT` trap re-enables autosaving even if the backup fails midway.
+
+Make the script executable and add it to your user crontab (`crontab -e`) so that it runs every night at 10:00 PM:
+
+```bash
+chmod +x ~/docker-projects/minecraft/backup/backup.sh
+```
+
+```text
+0 22 * * * /home/imad/docker-projects/minecraft/backup/backup.sh
+```
+
+#### Upgrading Minecraft versions
+
+With the server in Docker, upgrading to a newer Minecraft release such as `26.4` takes four steps:
+
+1. Stop the server with `~/docker-projects/minecraft/stop.sh` and take a fresh backup with `~/docker-projects/minecraft/backup/backup.sh`.
+2. Update `VERSION` in `~/docker-projects/minecraft/docker-compose.yml`.
+3. Replace the mod JARs in `~/docker-projects/minecraft/data/mods/` and any Vanilla Tweaks datapacks in `data/world/datapacks/` with builds for the new version.
+4. Start the server with `~/docker-projects/minecraft/start.sh`. The container downloads the matching Minecraft server and Fabric loader automatically.
+
 ## Native services and automation
 
 ### Music backup
@@ -2407,333 +2610,11 @@ Add this single line to run the wrapper script every night at 9:00 PM:
 0 21 * * * /home/imad/docker-projects/planka/backup/run_backup.sh
 ```
 
-### Minecraft server
-
-We use [Fabric](https://fabricmc.net/) to host a lightweight, modded Minecraft server directly on the mini PC. 
-
-First, install the required dependencies. The server requires `Java 21` to run. You also need `screen` to run the server in the background and `unzip` for archive extraction:
-
-```bash
-sudo nala install openjdk-21-jre-headless screen unzip -y
-```
-
-Next, create the server directories. Because the `/opt/` directory is owned by the root system, we need to create the folders using `sudo` and then change the ownership to our main user (`imad`). This prevents permission errors later when our automated scripts and dashboard try to manage the files.
-
-```bash
-sudo mkdir -p /opt/minecraft/server
-sudo mkdir -p /opt/minecraft/backups
-sudo chown -R imad:imad /opt/minecraft
-```
-
-Now, navigate to the server folder and download the [Fabric installer](https://fabricmc.net/use/installer/):
-
-```bash
-cd /opt/minecraft/server
-curl -o fabric-installer.jar https://maven.fabricmc.net/net/fabricmc/fabric-installer/1.1.1/fabric-installer-1.1.1.jar
-```
-
-> [!NOTE]
-> The version `1.1.1` of the installer is the latest at the time of writing, but you can check for newer versions on the [official Maven repository](https://maven.fabricmc.net/net/fabricmc/fabric-installer/) and update the URL accordingly.
-
-Run the installer via the command line to generate the server files for Minecraft `1.21.11` and Fabric loader `0.18.4`. This will automatically download the necessary core `.jar` files:
-
-```bash
-java -jar fabric-installer.jar server -mcversion 1.21.11 -loader 0.18.4 -downloadMinecraft
-```
-
-> [!NOTE]
-> You can change the `-mcversion` and `-loader` parameters to install different versions of Minecraft and Fabric.
-
-Clean up the folder by removing the installer:
-
-```bash
-rm fabric-installer.jar
-```
-
-#### Accepting the EULA
-
-Before the server can fully start, you must accept the [Minecraft End User License Agreement (EULA)](https://www.minecraft.net/en-us/eula). Run the server once to generate the necessary files. It will intentionally fail and create a `eula.txt` file:
-
-```bash
-java -jar fabric-server-launch.jar nogui
-```
-
-Open the file, or use this command to automatically accept the agreement:
-
-```bash
-echo "eula=true" > eula.txt
-```
-
-#### Start and stop scripts
-
-We need to create scripts to easily start and stop the server in the background using `screen`. These scripts also automatically start and stop the `playit` remote tunnel service so external access only runs while the server is active.
-
-Create the start script:
-
-```bash
-nano start.sh
-```
-
-Paste the following code. This command launches the `playit` background tunnel, creates a detached screen session named `mc-server`, and allocates 4GB of RAM to the Java process:
-
-```bash
-#!/bin/bash
-sudo systemctl start playit
-screen -dmS mc-server java -Xms4G -Xmx4G -jar fabric-server-launch.jar nogui
-```
-
-Create the stop script:
-
-```bash
-nano stop.sh
-```
-
-Paste the following code. It stops the remote tunnel first, checks if the screen session is active, and sends the graceful `stop` command directly into the running Minecraft session:
-
-```bash
-#!/bin/bash
-sudo systemctl stop playit
-
-if screen -list | grep -q "\.mc-server"; then
-    echo "Stopping Minecraft server..."
-    screen -S mc-server -X stuff "stop$(printf \\r)"
-else
-    echo "Minecraft server is already stopped."
-fi
-```
-
-Make both scripts executable:
-
-```bash
-chmod +x start.sh stop.sh
-```
-
-You can now start the server by running `/opt/minecraft/server/start.sh`.
-
-#### Server mods
-
-Fabric requires mods to be placed in the `mods` folder inside the server directory. 
-
-```bash
-mkdir /opt/minecraft/server/mods
-```
-
-You must download the correct Fabric versions of the mods and place them in this folder. 
-
-> [!WARNING]  
-> Do not place client-side mods like `JourneyMap` or `Punchy` in this folder, or the headless server will crash. 
-
-Here are some core server mods I installed:
-
-- [Fabric API](https://www.curseforge.com/minecraft/mc-mods/fabric-api): The core library required by almost all Fabric mods.
-- [Balm](https://www.curseforge.com/minecraft/mc-mods/balm): A required dependency library for Waystones.
-- [Waystones](https://www.curseforge.com/minecraft/mc-mods/waystones): Allows players to teleport between activated monuments.
-- [True Ending](https://www.curseforge.com/minecraft/mc-mods/true-ending): Overhauls the Ender Dragon fight.
-- [Just Enough Items (JEI)](https://www.curseforge.com/minecraft/mc-mods/jei): Required on the server for Minecraft 1.21.2 and newer to sync crafting recipes to the players.
-
-#### Player whitelisting
-
-When running a Minecraft server, especially one reachable beyond your local network, enabling a player whitelist is essential. Without a whitelist, any automated scanner or internet bot that discovers the address can join the game and grief your builds.
-
-Because this server runs in offline mode (`online-mode=false` in `server.properties`) to allow players without an official Microsoft account to join, player UUIDs are calculated locally using Version 3 UUIDs instead of being verified by Mojang. 
-
-If you use the in-game command `whitelist add <player>`, Minecraft might query Mojang's online database, which can assign an online UUID or force the username to lowercase, causing connection rejections for offline clients.
-
-To prevent this, find the exact offline UUIDs of players who have previously connected by checking the user cache:
-
-```bash
-cat /opt/minecraft/server/usercache.json
-```
-
-Then, manually configure `/opt/minecraft/server/whitelist.json` with the exact offline UUIDs and username capitalization:
-
-```json
-[
-  {
-    "uuid": "a1d01527-4ad8-33f8-a6a3-3d42faf73a26",
-    "name": "xxx"
-  },
-  {
-    "uuid": "688ccb37-cc3c-3aaf-b62a-639da407040c",
-    "name": "xxx"
-  }
-]
-```
-
-Finally, attach to the running `screen` console (or send the commands directly from your terminal) to enable and reload the whitelist:
-
-```bash
-screen -S mc-server -X stuff "whitelist on$(printf \\r)"
-screen -S mc-server -X stuff "whitelist reload$(printf \\r)"
-```
-
-With the whitelist enabled, anyone not on this list will be rejected immediately before world data is ever sent to their client.
-
-#### Remote access with playit.gg
-
-Playing on LAN works well when all players are on the same local network. However, when playing with friends or family located in different cities, you need a way to route remote connections to the mini PC.
-
-Standard solutions have notable drawbacks:
-
-- **Direct port forwarding**: Requires opening port `25565` on your router, exposes your home public IP address, and often fails due to [ISP Carrier-Grade NAT](https://en.wikipedia.org/wiki/Carrier-grade_NAT) (CGNAT) or dynamic IP changes.
-- **Mesh VPNs (like Tailscale)**: Require every player to install and configure client software on their machines.
-
-To keep the setup completely frictionless for remote players, we use [playit.gg](https://playit.gg/). It establishes an outbound, encrypted tunnel to an anycast routing network. Remote players simply connect using a public gaming domain (such as `something.tun.ply.gg`) directly in the Minecraft multiplayer menu without installing any extra software.
-
-##### Security model and network isolation
-
-`playit.gg` operates as an **application-layer TCP proxy**, not a VPN. Here is why this setup is secure:
-
-- **Strict port isolation**: The tunnel maps exclusively to `127.0.0.1:25565`. Remote traffic cannot reach SSH (port 22), the Docker dashboard, local files, or any other device on the home network.
-- **Scanner blocking**: The tunnel is configured with "Block numerical IP and scanners", which drops automated internet-wide port scans before they reach the server.
-
-  ![playit tunnel configuration screenshot](images/playit_tunnel_config.png)
-
-- **Non-root execution**: The `playit` agent daemon runs as an unprivileged system user (`playit`), and Minecraft runs as user `imad`.
-
-##### Installing playit
-
-Install the official package repository and agent daemon using their automated install script:
-
-```bash
-curl -fsSL https://packages.playit.gg/install.sh | sudo bash
-```
-
-The script configures the GPG signing keys in `/usr/share/keyrings/playit.gpg`, adds the repository to `/etc/apt/sources.list.d/playit.list`, and installs the `playit` package via `apt`.
-
-##### Claiming the tunnel
-
-Run `playit` once in your terminal to generate a claim link:
-
-```bash
-playit
-```
-
-Copy the generated URL (e.g. `https://playit.gg/claim/xxxx-xxxx`) and open it in your web browser. Follow these steps:
-
-- Log in or create an account on playit.gg.
-- Assign an agent name matching your server.
-- In the next steps, select the following options:
-  - **Tunnel Type**: `Minecraft Java`
-  - **Local IP**: `127.0.0.1`
-  - **Local Port**: `25565`
-  - **Proxy Protocol**: `None`
-- Once created, note your assigned public address (e.g. `something.tun.ply.gg`).
-- In your server terminal, press `Ctrl + C` to stop the foreground process.
-
-##### On-demand tunnel lifecycle
-
-To maintain absolute peace of mind, the tunnel should not remain active when you are not playing. We want an **on-demand lifecycle**: when Minecraft starts, the tunnel opens; when Minecraft stops (or during the nightly sleep), the tunnel closes completely.
-
-First, prevent `playit` from launching automatically on server boot:
-
-```bash
-sudo systemctl disable playit
-```
-
-Because the Minecraft scripts and the FastAPI web dashboard run under your regular user, they need permission to start and stop the `playit` service without hanging on a sudo password prompt.
-
-Add a drop-in sudoers rule:
-
-```bash
-echo "imad ALL=(ALL) NOPASSWD: /usr/bin/systemctl start playit, /usr/bin/systemctl stop playit" | sudo tee /etc/sudoers.d/playit
-```
-
-Set the file permissions so the root owner and group can read it, and nobody can write to it:
-
-```bash
-sudo chmod 440 /etc/sudoers.d/playit
-```
-
-With these permissions in place, `start.sh` starts `playit` automatically, `stop.sh` terminates it, and the nightly shutdown script (`nightly_sleep.sh`) guarantees the tunnel is severed every night.
-
-#### Automated backups
-
-To prevent data loss, we will schedule a script to back up the world files every night. 
-
-First, go to your Healthchecks dashboard, create a new check scheduled for 10:00 PM (`0 22 * * *`), and copy the unique Ping URL.
-
-<!-- // TODO: Healthchecks dashboard showing the new Minecraft backup check and the Ping URL -->
-
-Create the backup script:
-
-```bash
-nano /opt/minecraft/backup.sh
-```
-
-Paste the following code, ensuring you replace the `HEALTHCHECK_URL` with your new UUID:
-
-```bash
-#!/bin/bash
-set -e
-
-main() {
-    setup_variables
-    create_directory
-    ping_healthcheck_start
-    create_backup
-    clean_old_backups
-    ping_healthcheck_success
-}
-
-setup_variables() {
-    export BACKUP_DIR="/opt/minecraft/backups"
-    export SERVER_DIR="/opt/minecraft/server"
-    export TIMESTAMP=$(date +"%Y-%m-%d_%H-%M-%S")
-    export BACKUP_FILE="$BACKUP_DIR/world_backup_$TIMESTAMP.tar.gz"
-    export HEALTHCHECK_URL="http://192.168.1.14:6969/ping/your-uuid-here"
-}
-
-create_directory() {
-    mkdir -p "$BACKUP_DIR"
-}
-
-ping_healthcheck_start() {
-    curl -fsS --retry 3 "$HEALTHCHECK_URL/start" > /dev/null
-}
-
-create_backup() {
-    # We only backup the world folder, which contains DIM-1 and DIM1 in Fabric
-    tar -czf "$BACKUP_FILE" -C "$SERVER_DIR" world
-}
-
-clean_old_backups() {
-    # Delete backups older than 7 days to save SSD space
-    find "$BACKUP_DIR" -type f -name "world_backup_*.tar.gz" -mtime +7 -delete || true
-}
-
-ping_healthcheck_success() {
-    curl -fsS --retry 3 "$HEALTHCHECK_URL" > /dev/null
-}
-
-main
-```
-
-Make the script executable:
-
-```bash
-chmod +x /opt/minecraft/backup.sh
-```
-
-Add it to your user crontab:
-
-```bash
-crontab -e
-```
-
-Add this line so it runs automatically every day at 10:00 PM:
-
-```text
-0 22 * * * /opt/minecraft/backup.sh
-```
-
 ### Minecraft dashboard
 
-The dashboard allows users on the local network to start and stop the Minecraft server from a web browser, see how many people are connected, and track the server uptime.
+The dashboard allows users on the local network to start and stop the Minecraft Docker container from a web browser, see how many people are connected, track server uptime via `docker inspect`, and browse world/player/backup statistics from `~/docker-projects/minecraft/`.
 
-Because it needs direct access to the `screen` session running on the host machine, this application runs natively rather than in a Docker container. The backend is powered by [FastAPI](https://fastapi.tiangolo.com/) (managed by `uv`), and the frontend is built with [Vue.js](https://vuejs.org/).
-
-The source code and built files live in `/opt/minecraft/dashboard`.
+The backend is powered by [FastAPI](https://fastapi.tiangolo.com/) (managed by `uv`), and the frontend is built with [Vue.js](https://vuejs.org/). The source code and built files live in `/opt/minecraft/dashboard`.
 
 #### Systemd backend service
 
@@ -2868,7 +2749,7 @@ Make sure to replace `your-uuid-here` with your actual Healthchecks UUID:
 #!/bin/bash
 set -e
 
-MINECRAFT_STOP_SCRIPT="/opt/minecraft/server/stop.sh"
+MINECRAFT_STOP_SCRIPT="/home/imad/docker-projects/minecraft/stop.sh"
 HEALTHCHECK_URL="http://192.168.1.14:6969/ping/your-uuid-here"
 
 main() {
